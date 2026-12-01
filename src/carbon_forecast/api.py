@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
-from . import __version__, config
+from . import __version__, config, monitoring
 from .data import UpstreamError, clean_series, fetch_official_forecast, fetch_recent
 from .model import CarbonForecaster
 from .synthetic import synthetic_intensity
@@ -68,11 +68,14 @@ class _State:
         self.model: CarbonForecaster | None = None
         self.history_fetcher: Callable[[], pd.DataFrame] = lambda: fetch_recent(config.HISTORY_DAYS_FOR_INFERENCE)
         self.official_fetcher: Callable[[datetime], pd.Series] = fetch_official_forecast
+        self.monitor_fetcher: Callable[[], pd.DataFrame] = lambda: fetch_recent(config.MONITORING_DAYS)
         if os.getenv("CARBON_SYNTHETIC") == "1":  # offline local development only
-            demo = synthetic_intensity(days=config.HISTORY_DAYS_FOR_INFERENCE)
-            self.history_fetcher = lambda: demo
+            demo = synthetic_intensity(days=config.MONITORING_DAYS)
+            self.history_fetcher = lambda: demo.iloc[-config.HISTORY_DAYS_FOR_INFERENCE * config.STEPS_PER_DAY :]
             self.official_fetcher = lambda start: pd.Series(dtype="float64")
+            self.monitor_fetcher = lambda: demo
         self.cache: dict[str, tuple[float, ForecastResponse]] = {}
+        self.monitor_cache: tuple[float, dict] | None = None
         self.lock = threading.Lock()
 
 
@@ -219,3 +222,25 @@ def forecast(
         resp = _build_forecast(model, hours, window_hours)
         state.cache[key] = (time.time(), resp)
         return resp
+
+
+@app.get("/monitoring")
+def monitoring_report() -> dict:
+    """Is the live model still performing as it did in training?
+
+    Replays the deployed model over every forecast origin since it was trained and compares its error
+    and interval coverage with its held-out calibration window, and checks input drift (PSI) against the
+    last four weeks of training data. ``status`` is ok / warn / alert; ``recommend_retrain`` is true on alert.
+    """
+    model = _require_model()
+    with state.lock:
+        if state.monitor_cache and time.time() - state.monitor_cache[0] < config.MONITORING_CACHE_SECONDS:
+            return state.monitor_cache[1]
+        try:
+            y = clean_series(state.monitor_fetcher())
+        except UpstreamError as exc:
+            raise HTTPException(status_code=503, detail="Carbon Intensity API unavailable") from exc
+        report = monitoring.check(model, y)
+        report["generated_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+        state.monitor_cache = (time.time(), report)
+        return report

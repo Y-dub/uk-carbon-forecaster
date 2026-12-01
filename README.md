@@ -96,6 +96,7 @@ the same year of data:
 | --- | --- |
 | `GET /forecast?hours=24&window_hours=2` | Half-hourly forecast with 80% intervals, NESO's official forecast alongside, and the lowest-carbon window |
 | `GET /model` | Model card: training window, features, backtest metrics |
+| `GET /monitoring` | Is the live model still performing as trained? Accuracy, interval coverage and input drift since training |
 | `GET /health` | Liveness and model status |
 | `GET /docs` | Interactive OpenAPI docs |
 
@@ -107,7 +108,7 @@ serving stale or invented data.
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-pytest                                                                 # 22 tests, offline
+pytest                                                                 # 40 tests, offline
 python -m carbon_forecast.train --days 365 --folds 6 --data-csv data/raw.csv   # real data, ~5 min
 python scripts/update_readme.py                                        # refresh the Results section
 uvicorn carbon_forecast.api:app --reload                               # http://127.0.0.1:8000/docs
@@ -124,6 +125,36 @@ Offline: `python -m carbon_forecast.train --synthetic --days 90` then `CARBON_SY
 - **Hosting:** Render, from `render.yaml`. Auto-deploys on push to `main`.
 - **Retraining:** a scheduled workflow triggers a Render redeploy every Monday, which retrains the model
   on the latest data.
+- **Google Cloud Run:** the same image deploys to Cloud Run (London region) with one script, built by Cloud
+  Build and stored in Artifact Registry, with an optional keyless (Workload Identity Federation) weekly
+  redeploy from GitHub Actions. See [docs/cloud_run.md](docs/cloud_run.md).
+
+## Monitoring
+
+`GET /monitoring` answers one question: is the live model still as good as it was when it was trained?
+A daily GitHub Actions job calls it, writes the report to the job summary, fails (so GitHub emails an
+alert) when something is wrong, and can trigger a retrain.
+
+| Check | How | Warn / alert |
+| --- | --- | --- |
+| **Accuracy** | Replays the deployed model at every forecast origin since training, using only data available at each origin (so no stored predictions are needed), and compares its MAE with its held-out calibration error | MAE 1.3× / 1.6× the reference |
+| **Interval coverage** | Share of actuals inside the 80% conformal interval; conformal guarantees hold only while the error distribution is unchanged | 20 / 30 points below nominal |
+| **Input drift** | PSI of key inputs and the grid's level over the last week, against the training data | Warn only, when 2+ inputs leave their normal weekly range |
+
+**Thresholds came from simulation, not textbook values.** With the usual PSI cut-offs (0.1 / 0.25), an
+unchanged model raised false drift alarms in most simulated weeks. Half-hourly inputs are strongly
+autocorrelated, so one week behaves like far fewer independent samples than its 336 points. Drift is
+instead judged against how much PSI normally moves from week to week in the training history, and warns
+only when several inputs move together. Weekly interval coverage of an unchanged model also swung between
+61% and 87%, so coverage thresholds are wide.
+
+In simulation:
+- a level shift (grid 80% dirtier) was flagged as an alert on accuracy, coverage and drift
+- a noisier grid with unchanged inputs was caught by accuracy alone
+- six unchanged runs with six months of history raised no drift warnings
+
+Drift on its own never triggers a retrain: the model's features are relative to the latest value, so a
+shifted input matters only if accuracy or coverage suffers.
 
 ## Experiment tracking on Databricks (MLflow)
 
@@ -167,11 +198,14 @@ src/carbon_forecast/
   evaluate.py   rolling-origin backtest and baselines
   train.py      CLI: fetch, backtest, train, save model + metrics + plot
   tracking.py   MLflow: backtest runs, ablation and sweep grids, pyfunc packaging and registration
+  monitoring.py live checks: replayed accuracy, interval coverage, calibrated input drift
+  monitor.py    scheduled job: fetch /monitoring, summarise, fail and retrain on alert
 databricks/     notebooks: Delta ingest, MLflow experiments, Unity Catalog registry, batch forecasts
+deploy/cloud-run/  Cloud Build config and deploy script for Google Cloud Run
 scripts/
   update_readme.py  rewrites the Results section from models/metrics.json
   api.py        FastAPI service
-tests/          data, features (incl. leakage test), model, API, MLflow tracking
+tests/          data, features (incl. leakage test), model, API, MLflow tracking, monitoring
 ```
 
 ## Limitations and next steps

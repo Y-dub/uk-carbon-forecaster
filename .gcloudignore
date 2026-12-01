@@ -1,0 +1,9 @@
+.git
+.github
+.venv
+mlruns
+data
+__pycache__
+*.pyc
+databricks
+docs

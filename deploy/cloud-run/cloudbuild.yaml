@@ -1,0 +1,12 @@
+# Cloud Build: build the image (the Dockerfile trains the model during the build) and push it.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "--build-arg", "TRAIN_ARGS=${_TRAIN_ARGS}", "-t", "${_IMAGE}", "."]
+images:
+  - ${_IMAGE}
+substitutions:
+  _IMAGE: ""
+  _TRAIN_ARGS: "--days 180 --folds 6"
+options:
+  logging: CLOUD_LOGGING_ONLY
+timeout: 1800s

@@ -34,4 +34,5 @@ jobs:
           for i in $(seq 1 30); do curl -sf localhost:8000/health && break; sleep 1; done
           curl -sf localhost:8000/health | grep '"model_loaded":true'
           curl -sf "localhost:8000/forecast?hours=6" | grep '"predicted"'
+          curl -sf localhost:8000/monitoring | grep '"status"'
           docker logs app

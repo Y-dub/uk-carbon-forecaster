@@ -1,0 +1,36 @@
+name: Model monitoring
+
+# Daily check of the live model: replays its forecasts since training against the actuals,
+# checks interval coverage and input drift. The job fails (and GitHub emails you) on an alert,
+# and triggers a retrain if RETRAIN_HOOK_URL is set.
+on:
+  schedule:
+    - cron: "43 6 * * *"
+  workflow_dispatch:
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install requests
+      - name: Check live model
+        env:
+          PYTHONPATH: src
+          MONITOR_URL: ${{ vars.MONITOR_URL || 'https://uk-carbon-forecaster.onrender.com' }}
+          RETRAIN_HOOK_URL: ${{ secrets.RETRAIN_HOOK_URL }}
+        run: |
+          ARGS="--url $MONITOR_URL --summary $GITHUB_STEP_SUMMARY"
+          if [ -n "$RETRAIN_HOOK_URL" ]; then ARGS="$ARGS --retrain-hook $RETRAIN_HOOK_URL"; fi
+          python -m carbon_forecast.monitor $ARGS
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitoring-report
+          path: monitoring_report.json
+          retention-days: 90

@@ -124,6 +124,7 @@ class CarbonForecaster:
 
         self.shrinkage, self.interval_offsets = {}, {}
         n_calib = 0
+        calib_abs_err: list[np.ndarray] = []
         if calibrate:
             cutoff = rows["target_time"].max() - pd.Timedelta(days=self.calib_days)
             proper = rows[rows["target_time"] < cutoff]  # no target overlaps the calibration window
@@ -138,6 +139,7 @@ class CarbonForecaster:
                     p, t = change_pred[m], change_true[m]
                     w = float(np.clip(np.dot(p, t) / max(np.dot(p, p), 1e-9), 0.0, 1.0)) if self.use_shrinkage else 1.0
                     resid = t - w * p
+                    calib_abs_err.append(np.abs(resid))
                     self.shrinkage[int(h)] = w
                     self.interval_offsets[int(h)] = (float(np.quantile(resid, lo_q)), float(np.quantile(resid, hi_q)))
                 n_calib = int(len(calib))
@@ -160,6 +162,13 @@ class CarbonForecaster:
             if self.interval_offsets
             else None,
         }
+        if calib_abs_err:
+            from .monitoring import reference_profile
+
+            self.metadata["monitoring_reference"] = {
+                "calibration_mae": float(np.concatenate(calib_abs_err).mean()),
+                "inputs": reference_profile(y, origin_stride=self.origin_stride),
+            }
         return self
 
     def predict_rows(self, rows: pd.DataFrame) -> pd.DataFrame:

@@ -31,4 +31,8 @@ METRICS_PATH = MODEL_DIR / "metrics.json"
 # How long the API caches a forecast before refetching live data.
 FORECAST_CACHE_SECONDS = int(os.getenv("FORECAST_CACHE_SECONDS", "900"))
 
+# Monitoring: history to fetch (7-day evaluation window + 7 days for weekly lags + buffer) and cache time.
+MONITORING_DAYS = 16
+MONITORING_CACHE_SECONDS = int(os.getenv("MONITORING_CACHE_SECONDS", "3600"))
+
 RANDOM_STATE = 42
