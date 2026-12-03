@@ -8,14 +8,29 @@ are skipped and the rest still run. CI installs everything, so all of them run t
 from __future__ import annotations
 
 import shutil
+import subprocess
 
 import pandas as pd
 import pytest
 
 pyspark = pytest.importorskip("pyspark")
 pytest.importorskip("delta")
-if shutil.which("java") is None:
-    pytest.skip("Java is required for local Spark", allow_module_level=True)
+
+
+def java_works() -> bool:
+    """True only if a real Java runtime answers. macOS has a /usr/bin/java placeholder that exists even when
+    no Java is installed, so checking that the command exists is not enough."""
+    if shutil.which("java") is None:
+        return False
+    try:
+        return subprocess.run(["java", "-version"], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+if not java_works():
+    pytest.skip("Spark needs Java 17+ (macOS: brew install openjdk@17, then set JAVA_HOME)",
+                allow_module_level=True)
 
 from carbon_forecast.lakehouse import merge_intensity, quality_checks, read_landing_csv, score_forecasts  # noqa: E402
 
