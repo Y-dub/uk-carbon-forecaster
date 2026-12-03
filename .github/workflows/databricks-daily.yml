@@ -42,11 +42,12 @@ jobs:
           cache: pip
       - uses: databricks/setup-cli@main
         if: steps.secrets.outputs.ok == 'true'
-      - name: Land data in the Unity Catalog volume
+      - name: Build the package wheel, land data and wheel in the Unity Catalog volume
         if: steps.secrets.outputs.ok == 'true'
         run: |
-          pip install -e ".[databricks]"
-          python scripts/land_to_databricks.py --days "${{ inputs.days || '16' }}"
+          pip install -e ".[databricks]" build
+          python -m build --wheel --outdir dist
+          python scripts/land_to_databricks.py --days "${{ inputs.days || '16' }}" --package dist/*.whl
       - name: Deploy the bundle
         if: steps.secrets.outputs.ok == 'true'
         run: databricks bundle deploy -t dev

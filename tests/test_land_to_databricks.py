@@ -9,16 +9,26 @@ import pandas as pd
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from land_to_databricks import land, to_csv_bytes  # noqa: E402
+from land_to_databricks import land, to_csv_bytes, upload_package  # noqa: E402
 
 
 class FakeFiles:
     def __init__(self):
         self.uploads = {}
+        self.deleted = []
 
     def upload(self, path, contents, overwrite=False):
-        assert overwrite, "the landing file is replaced every day"
+        assert overwrite, "landed files are replaced, never appended"
         self.uploads[path] = contents.read()
+
+    def list_directory_contents(self, folder):
+        from types import SimpleNamespace
+
+        return [SimpleNamespace(path=p) for p in self.uploads if p.startswith(folder + "/")]
+
+    def delete(self, path):
+        self.deleted.append(path)
+        self.uploads.pop(path)
 
 
 class FakeClient:
@@ -48,10 +58,10 @@ def test_refuses_to_land_an_empty_fetch():
 
 def test_the_landed_file_round_trips_through_the_spark_reader(tmp_path):
     pytest.importorskip("pyspark")
-    import shutil
+    from test_lakehouse import java_works
 
-    if shutil.which("java") is None:
-        pytest.skip("Java needed for Spark")
+    if not java_works():
+        pytest.skip("Spark needs Java 17+ (macOS: brew install openjdk@17, then set JAVA_HOME)")
     from pyspark.sql import SparkSession
 
     from carbon_forecast.lakehouse import quality_checks, read_landing_csv
@@ -62,3 +72,17 @@ def test_the_landed_file_round_trips_through_the_spark_reader(tmp_path):
     df = read_landing_csv(spark, str(p))
     q = quality_checks(df)
     assert q.rows == 4 and q.null_actuals == 2 and q.missing_half_hours == 0 and not q.blocking
+
+
+def test_package_upload_keeps_exactly_one_wheel(tmp_path):
+    client = FakeClient()
+    folder = "/Volumes/workspace/carbon/raw/packages"
+    client.files.uploads[f"{folder}/carbon_forecast-0.0.9-py3-none-any.whl"] = b"old"
+    client.files.uploads[f"{folder}/notes.txt"] = b"not a wheel: left alone"
+    wheel = tmp_path / "carbon_forecast-0.1.0-py3-none-any.whl"
+    wheel.write_bytes(b"new")
+    target = upload_package(client, wheel, "workspace", "carbon")
+    assert target == f"{folder}/carbon_forecast-0.1.0-py3-none-any.whl"
+    wheels = [p for p in client.files.uploads if p.endswith(".whl")]
+    assert wheels == [target] and client.files.uploads[target] == b"new"
+    assert f"{folder}/notes.txt" in client.files.uploads
