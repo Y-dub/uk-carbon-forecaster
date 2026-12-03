@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from land_to_databricks import land, to_csv_bytes, upload_package  # noqa: E402
+from land_to_databricks import ensure_volume, land, to_csv_bytes, upload_package  # noqa: E402
 
 
 class FakeFiles:
@@ -86,3 +86,48 @@ def test_package_upload_keeps_exactly_one_wheel(tmp_path):
     wheels = [p for p in client.files.uploads if p.endswith(".whl")]
     assert wheels == [target] and client.files.uploads[target] == b"new"
     assert f"{folder}/notes.txt" in client.files.uploads
+
+
+class FakeCatalog:
+    """Schemas or volumes API: get/read raise NotFound unless the object exists."""
+
+    def __init__(self, existing):
+        self.existing = set(existing)
+        self.created = []
+
+    def _lookup(self, full_name):
+        from databricks.sdk.errors import NotFound
+
+        if full_name not in self.existing:
+            raise NotFound(f"{full_name} does not exist")
+
+    get = read = _lookup
+
+    def create(self, name, catalog_name, schema_name=None, **_):
+        full = ".".join(x for x in (catalog_name, schema_name, name) if x)
+        if full in self.existing:
+            from databricks.sdk.errors import BadRequest
+
+            raise BadRequest(f"'{name}' already exists")  # what Free Edition returns
+        self.existing.add(full)
+        self.created.append(full)
+
+
+def _client(schemas=(), volumes=()):
+    c = FakeClient()
+    c.schemas, c.volumes = FakeCatalog(schemas), FakeCatalog(volumes)
+    return c
+
+
+def test_ensure_volume_creates_what_is_missing_on_first_run():
+    pytest.importorskip("databricks.sdk")
+    c = _client()
+    assert ensure_volume(c, "workspace", "carbon") == ["schema workspace.carbon", "volume workspace.carbon.raw"]
+
+
+def test_ensure_volume_leaves_existing_objects_alone():
+    pytest.importorskip("databricks.sdk")
+    c = _client(schemas={"workspace.carbon"}, volumes={"workspace.carbon.raw"})
+    assert ensure_volume(c, "workspace", "carbon") == []  # would raise BadRequest if it tried to create
+    c = _client(schemas={"workspace.carbon"})
+    assert ensure_volume(c, "workspace", "carbon") == ["volume workspace.carbon.raw"]

@@ -34,19 +34,26 @@ def to_csv_bytes(raw: pd.DataFrame) -> bytes:
     return raw[["actual", "forecast"]].to_csv(index_label="from").encode()
 
 
-def ensure_volume(client, catalog: str, schema: str, volume: str = "raw") -> None:
-    from databricks.sdk.errors import AlreadyExists, ResourceAlreadyExists
+def ensure_volume(client, catalog: str, schema: str, volume: str = "raw") -> list[str]:
+    """Create the schema and volume only if they are missing. Returns what was created.
+
+    Existence is checked first rather than catching "already exists" errors, because workspaces report that
+    case with different error types (Free Edition returns a plain BadRequest)."""
+    from databricks.sdk.errors import NotFound
     from databricks.sdk.service.catalog import VolumeType
 
-    for create in (
-        lambda: client.schemas.create(name=schema, catalog_name=catalog),
-        lambda: client.volumes.create(catalog_name=catalog, schema_name=schema, name=volume,
-                                      volume_type=VolumeType.MANAGED),
-    ):
-        try:
-            create()
-        except (AlreadyExists, ResourceAlreadyExists):
-            pass
+    created = []
+    try:
+        client.schemas.get(f"{catalog}.{schema}")
+    except NotFound:
+        client.schemas.create(name=schema, catalog_name=catalog)
+        created.append(f"schema {catalog}.{schema}")
+    try:
+        client.volumes.read(f"{catalog}.{schema}.{volume}")
+    except NotFound:
+        client.volumes.create(catalog_name=catalog, schema_name=schema, name=volume, volume_type=VolumeType.MANAGED)
+        created.append(f"volume {catalog}.{schema}.{volume}")
+    return created
 
 
 def land(client, data: bytes, catalog: str, schema: str, name: str = "latest.csv") -> str:
@@ -87,7 +94,8 @@ def main() -> None:
     raw = fetch_recent(a.days)
     data = to_csv_bytes(raw)
     client = WorkspaceClient()  # reads DATABRICKS_HOST / DATABRICKS_TOKEN
-    ensure_volume(client, a.catalog, a.schema)
+    for item in ensure_volume(client, a.catalog, a.schema):
+        log.info("Created %s", item)
     path = land(client, data, a.catalog, a.schema)
     log.info("Landed %d half-hours (%s to %s) at %s", len(raw), raw.index.min(), raw.index.max(), path)
     if a.package:
