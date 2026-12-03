@@ -1,77 +1,56 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 00 · Set up storage and ingest half-hourly carbon intensity into Delta
+# MAGIC # 00 · Ingest the landed file into Delta (incremental)
 # MAGIC
-# MAGIC Creates a schema and a volume in Unity Catalog, reads the raw CSV you uploaded, checks it, and writes a
-# MAGIC Delta table that the other notebooks read.
+# MAGIC The daily GitHub Action (`scripts/land_to_databricks.py`) fetches the last 16 days from the Carbon Intensity
+# MAGIC API and lands them at `/Volumes/<catalog>/<schema>/raw/landing/latest.csv`. Free Edition's serverless compute
+# MAGIC cannot call the API itself, so data arrives as a file.
 # MAGIC
-# MAGIC **Before running:** run this notebook once to create the volume, upload `data/raw.csv` to it
-# MAGIC (Catalog → `workspace` → `carbon` → Volumes → `raw` → **Upload to this volume**), then run it again.
-# MAGIC Free Edition restricts outbound internet, so we load a file instead of calling the Carbon Intensity API.
+# MAGIC This notebook checks the file, then **merges** it into the Delta table: new half-hours are inserted, actuals
+# MAGIC that have arrived or been revised since the last load are updated, and re-running the same file changes
+# MAGIC nothing. Every load is recorded in `ingest_log`. The logic lives in `src/carbon_forecast/lakehouse.py`,
+# MAGIC tested on a local Spark session.
 
 # COMMAND ----------
 
-dbutils.widgets.text("catalog", "workspace")
-dbutils.widgets.text("schema", "carbon")
-CATALOG = dbutils.widgets.get("catalog")
-SCHEMA = dbutils.widgets.get("schema")
-spark.conf.set("spark.sql.session.timeZone", "UTC")  # all timestamps are UTC
-
-spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.{SCHEMA}")
-spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOG}.{SCHEMA}.raw")
-RAW_PATH = f"/Volumes/{CATALOG}/{SCHEMA}/raw/raw.csv"
-TABLE = f"{CATALOG}.{SCHEMA}.intensity_halfhourly"
-print("Upload raw.csv to:", RAW_PATH)
+# MAGIC %run ./_common
 
 # COMMAND ----------
 
 from pyspark.sql import functions as F
 
-raw = (
-    spark.read.option("header", True).option("inferSchema", True).csv(RAW_PATH)
-    .select(
-        F.to_timestamp("from").alias("period_start"),  # UTC; the CSV carries a +00:00 offset
-        F.col("actual").cast("double").alias("actual"),
-        F.col("forecast").cast("double").alias("neso_forecast"),
-    )
-)
-display(raw.limit(5))
+from carbon_forecast.lakehouse import merge_intensity, quality_checks, read_landing_csv
+
+dbutils.widgets.text("landing_file", "latest.csv")
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.{SCHEMA}")
+spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOG}.{SCHEMA}.raw")
+LANDING = f"/Volumes/{CATALOG}/{SCHEMA}/raw/landing/{dbutils.widgets.get('landing_file')}"
+LOG_TABLE = f"{CATALOG}.{SCHEMA}.ingest_log"
+
+try:
+    dbutils.fs.ls(LANDING)
+except Exception:
+    dbutils.notebook.exit(f"No file at {LANDING} yet: run scripts/land_to_databricks.py (or the GitHub Action)")
 
 # COMMAND ----------
 
-# MAGIC %md
-# MAGIC ## Data checks
-# MAGIC The model needs a regular half-hourly series. Count duplicates, nulls and missing half-hours before writing.
-
-# COMMAND ----------
-
-bounds = raw.agg(F.min("period_start").alias("start"), F.max("period_start").alias("end")).first()
-expected = spark.sql(
-    f"SELECT explode(sequence(timestamp'{bounds.start}', timestamp'{bounds.end}', interval 30 minutes)) AS period_start"
-)
-checks = {
-    "rows": raw.count(),
-    "first_period": str(bounds.start),
-    "last_period": str(bounds.end),
-    "duplicate_periods": raw.groupBy("period_start").count().filter("count > 1").count(),
-    "null_actuals": raw.filter(F.col("actual").isNull()).count(),
-    "missing_half_hours": expected.join(raw, "period_start", "left_anti").count(),
-    "negative_actuals": raw.filter(F.col("actual") < 0).count(),
-}
-for k, v in checks.items():
+batch = read_landing_csv(spark, LANDING)
+report = quality_checks(batch)
+for k, v in report.as_dict().items():
     print(f"{k:>20}: {v}")
-assert checks["duplicate_periods"] == 0, "Duplicate half-hours: deduplicate before training"
-assert checks["negative_actuals"] == 0, "Carbon intensity cannot be negative"
+if report.blocking:
+    raise ValueError(f"Load stopped, file failed checks: {report.blocking}")  # fails the job; nothing is written
 
 # COMMAND ----------
+
+counts = merge_intensity(spark, batch, TABLE)
+print(f"Merged into {TABLE}: {counts}")
+spark.sql(f"COMMENT ON TABLE {TABLE} IS "
+          "'UK national carbon intensity (gCO2/kWh), half-hourly, from carbonintensity.org.uk'")
 
 (
-    raw.dropDuplicates(["period_start"])
-    .withColumn("ingested_at", F.current_timestamp())
-    .write.mode("overwrite").option("overwriteSchema", True)
-    .saveAsTable(TABLE)
+    spark.createDataFrame([{**report.as_dict(), **counts, "file": LANDING}])
+    .withColumn("loaded_at", F.current_timestamp())
+    .write.mode("append").option("mergeSchema", True).saveAsTable(LOG_TABLE)
 )
-spark.sql(
-    f"COMMENT ON TABLE {TABLE} IS 'UK national carbon intensity (gCO2/kWh), half-hourly, from carbonintensity.org.uk'"
-)
-display(spark.table(TABLE).orderBy(F.desc("period_start")).limit(5))
+display(spark.table(LOG_TABLE).orderBy(F.desc("loaded_at")).limit(10))

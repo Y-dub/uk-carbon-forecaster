@@ -156,20 +156,28 @@ In simulation:
 Drift on its own never triggers a retrain: the model's features are relative to the latest value, so a
 shifted input matters only if accuracy or coverage suffers.
 
-## Experiment tracking on Databricks (MLflow)
+## Databricks pipeline (Delta Lake, MLflow, Unity Catalog, Asset Bundle)
 
-The `databricks/` notebooks run the same package on Databricks: the data as a Delta table, every
-backtest logged as an MLflow run, the best configuration registered in Unity Catalog with a
-`champion` alias, and a batch job that forecasts with the champion and scores past forecasts against
-actuals. Setup takes about 15 minutes on the free Databricks Free Edition: see
-[docs/databricks.md](docs/databricks.md).
+The same package also runs on Databricks as a scheduled lakehouse pipeline, defined as code in
+`databricks.yml` (a Declarative Automation Bundle):
+
+- **Daily, end to end with no clicking.** A GitHub Action fetches the latest data (Free Edition cannot reach the
+  API), lands it in a Unity Catalog volume, deploys the bundle and runs the `carbon_daily` job: quality checks →
+  **Delta MERGE** (new half-hours inserted, late or revised actuals updated, re-runs change nothing) →
+  forecast with the registered `champion` model → accuracy by horizon saved to Delta.
+- **Experiments and promotion.** The `carbon_retrain` job logs every backtest as an MLflow run and registers the
+  best model in Unity Catalog; it only becomes `champion` if it beats the current one.
+- **Tested without a workspace.** The Spark and Delta logic (`src/carbon_forecast/lakehouse.py`) runs on local
+  Spark with Delta Lake in CI: reading the landed file, the checks, every MERGE case and the accuracy scoring.
+
+Setup takes about 20 minutes on the free Databricks Free Edition: see [docs/databricks.md](docs/databricks.md).
 
 | Notebook | What it does |
 | --- | --- |
-| `00_setup_and_ingest` | Unity Catalog schema and volume, data checks in Spark, Delta table |
+| `00_setup_and_ingest` | Checks the landed file in Spark (blocking on duplicates or negatives), Delta MERGE, load log |
 | `01_experiments` | Ablation grid and gradient-boosting sweep as nested MLflow runs: params, metrics, MAE at each horizon hour, charts |
 | `02_register_champion` | Refits the best run on all data, logs a pyfunc model with signature, registers it, promotes it to `champion` only if it beats the current one |
-| `03_batch_forecast` | Forecasts with `@champion`, appends to a Delta table, reports accuracy by horizon and model version |
+| `03_batch_forecast` | Forecasts with `@champion`, appends to a Delta table, saves accuracy by horizon and model version |
 
 The ablation grid regenerates the model-development table above as tracked runs (same year of data,
 6-fold backtest), instead of numbers copied by hand:
@@ -200,12 +208,16 @@ src/carbon_forecast/
   tracking.py   MLflow: backtest runs, ablation and sweep grids, pyfunc packaging and registration
   monitoring.py live checks: replayed accuracy, interval coverage, calibrated input drift
   monitor.py    scheduled job: fetch /monitoring, summarise, fail and retrain on alert
-databricks/     notebooks: Delta ingest, MLflow experiments, Unity Catalog registry, batch forecasts
+  lakehouse.py  Spark/Delta steps of the Databricks pipeline: read, quality checks, MERGE, accuracy scoring
+  api.py        FastAPI service
+databricks/     notebooks: Delta MERGE ingest, MLflow experiments, Unity Catalog registry, batch forecasts
+databricks.yml  the Databricks jobs as code (daily pipeline, retrain)
 deploy/cloud-run/  Cloud Build config and deploy script for Google Cloud Run
 scripts/
-  update_readme.py  rewrites the Results section from models/metrics.json
-  api.py        FastAPI service
-tests/          data, features (incl. leakage test), model, API, MLflow tracking, monitoring
+  update_readme.py      rewrites the Results section from models/metrics.json
+  land_to_databricks.py fetches recent data and lands it in the Unity Catalog volume (daily Action)
+tests/          data, features (incl. leakage test), model, API, MLflow tracking, monitoring,
+                Spark/Delta pipeline (local Spark), landing script
 ```
 
 ## Limitations and next steps

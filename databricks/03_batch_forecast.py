@@ -4,7 +4,8 @@
 # MAGIC
 # MAGIC Loads `carbon_forecaster@champion`, forecasts the next 24 hours from the latest 9 days in the Delta table,
 # MAGIC appends the forecast to `forecasts`, then scores every earlier forecast whose actuals have since arrived.
-# MAGIC Schedule it as a Job (Workflows → Create job → this notebook) after each data refresh.
+# MAGIC Runs as the second task of the `carbon_daily` job (see `databricks.yml`), right after notebook 00 merges the
+# MAGIC day's data. The accuracy table is saved as `forecast_accuracy` so it can be charted or alerted on.
 
 # COMMAND ----------
 
@@ -50,20 +51,13 @@ display(spark.table(FORECAST_TABLE).orderBy(F.desc("created_at"), "horizon").lim
 
 # MAGIC %md
 # MAGIC ## Accuracy of past forecasts
-# MAGIC Joins stored forecasts to actuals that have arrived since. On the first run this is empty; it fills in as
-# MAGIC new data is ingested (rerun notebook 00 with a newer CSV).
+# MAGIC Joins stored forecasts to actuals that have arrived since. Empty on the first day; it fills in as the daily
+# MAGIC job lands and merges newer actuals.
 
 # COMMAND ----------
 
-display(spark.sql(f"""
-    SELECT f.model_version,
-           CEIL(f.horizon / 2)                              AS horizon_hour,
-           COUNT(*)                                         AS n,
-           ROUND(AVG(ABS(f.point - a.actual)), 2)           AS mae,
-           ROUND(AVG(f.point - a.actual), 2)                AS bias,
-           ROUND(AVG(CAST(a.actual BETWEEN f.lower AND f.upper AS INT)) * 100, 1) AS interval_coverage_pct
-    FROM {FORECAST_TABLE} f
-    JOIN {TABLE} a USING (period_start)
-    GROUP BY 1, 2
-    ORDER BY 1, 2
-"""))
+from carbon_forecast.lakehouse import score_forecasts
+
+accuracy = score_forecasts(spark, FORECAST_TABLE, TABLE).withColumn("scored_at", F.current_timestamp())
+accuracy.write.mode("overwrite").option("overwriteSchema", True).saveAsTable(f"{CATALOG}.{SCHEMA}.forecast_accuracy")
+display(accuracy)

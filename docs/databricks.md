@@ -1,89 +1,83 @@
-# Running the experiments on Databricks with MLflow
+# The Databricks pipeline
 
-The `databricks/` notebooks run the same forecasting package on Databricks: data in a Delta table,
-every backtest tracked as an MLflow run, the best configuration registered in Unity Catalog with a
-`champion` alias, and a batch job that forecasts with the champion and monitors its accuracy.
+The same forecasting package runs on Databricks as a scheduled lakehouse pipeline:
 
 ```
-raw.csv ─► 00 ingest ─► Delta: intensity_halfhourly ─► 01 experiments ─► MLflow runs (params, metrics, charts)
-                                         │                                         │
-                                         │                                 02 register best
-                                         │                                         ▼
-                                         └──────────────► 03 batch forecast ◄─ UC model carbon_forecaster@champion
-                                                                 │
-                                                          Delta: forecasts ─► accuracy by horizon
+GitHub Actions (daily)                         Databricks (serverless, defined in databricks.yml)
+───────────────────────                        ─────────────────────────────────────────────────────────────
+NESO Carbon Intensity API                      job carbon_daily
+   │ scripts/land_to_databricks.py               00 ingest: checks ─► Delta MERGE ─► intensity_halfhourly
+   ▼                                                                       │          └► ingest_log
+UC volume raw/landing/latest.csv ──────────►     03 forecast: champion model ─► forecasts ─► forecast_accuracy
+   then: databricks bundle deploy + run
+                                               job carbon_retrain (paused; run by hand)
+                                                 01 experiments: MLflow runs ─► 02 register: UC model @champion
 ```
 
-Everything works on the **free** Databricks Free Edition. Its serverless compute restricts outbound
-internet, so the data is uploaded as a file instead of fetched from the Carbon Intensity API.
+- **Why the data comes from GitHub Actions:** Free Edition's serverless compute only reaches a short list of
+  trusted domains, and the Carbon Intensity API is not on it. So an external job lands files in a Unity
+  Catalog volume and Databricks processes them, which is the usual split between ingestion and processing.
+- **Incremental, idempotent loads:** each day's file overlaps the previous days (16 days of history). The Delta
+  MERGE inserts new half-hours and updates actuals that arrived or were revised; a null actual never
+  overwrites a value, and loading the same file twice changes nothing. Duplicate or negative values stop the
+  load before anything is written. Every load is recorded in `ingest_log`.
+- **Tested off Databricks:** the Spark logic is in `src/carbon_forecast/lakehouse.py`, and
+  `tests/test_lakehouse.py` runs it on local Spark with Delta Lake in CI (including the MERGE cases: insert,
+  fill in, revise, re-run, null never overwrites).
 
-## 1. Create a workspace (5 minutes)
+## Set up (about 20 minutes, then it runs every day by itself)
 
-1. Sign up at **databricks.com/learn/free-edition** with Google, Microsoft or email.
-2. You get one workspace with a `workspace` catalog. No cluster to configure: notebooks run on serverless compute.
+### 1. Workspace and token
+1. Sign up for **Databricks Free Edition** (databricks.com/learn/free-edition). You get one workspace with a
+   `workspace` catalog and serverless compute.
+2. Copy the workspace URL from the browser (`https://<something>.cloud.databricks.com`).
+3. **User settings → Developer → Access tokens → Generate new token** (lifetime 90 days). Copy it.
 
-## 2. Add the repo as a Git folder
+### 2. Secrets in GitHub
+Repo **Settings → Secrets and variables → Actions → New repository secret**:
+- `DATABRICKS_HOST`: the workspace URL
+- `DATABRICKS_TOKEN`: the token
 
-1. In the left sidebar choose **Workspace → Home → Create → Git folder**.
-2. Git repository URL: `https://github.com/Y-dub/uk-carbon-forecaster`, provider GitHub, then **Create Git folder**.
-   A public repo needs no credentials.
-3. Open `databricks/` inside the new folder. The `.py` files show as notebooks.
+### 3. First load and first model (once)
+1. **Actions → Databricks daily → Run workflow**, days `365`. This lands a year of history (creating the
+   `workspace.carbon` schema and `raw` volume), deploys the bundle and runs the daily job. The **ingest** task
+   builds `intensity_halfhourly`; the **forecast** task fails this first time because no model is
+   registered yet. That is expected.
+2. In the workspace, open **Jobs & Pipelines → [dev yourname] carbon-forecaster retrain → Run now**. It runs the
+   ablation grid and the GBM sweep as MLflow runs (about an hour; if Free Edition's daily quota stops it, run it
+   again the next day, finished runs stay logged), then registers the best model as
+   `workspace.carbon.carbon_forecaster@champion`.
+3. Re-run **Databricks daily** (days `16`). All tasks should now be green.
 
-After you push changes to GitHub, click the branch name at the top of a notebook and **Pull** to update.
+From then on the workflow runs every morning at 07:37 UTC. The token lasts 90 days: renew it and update the
+secret before it expires.
 
-## 3. Ingest the data (`00_setup_and_ingest`)
+### Optional: from your laptop
+```bash
+brew tap databricks/tap && brew install databricks     # or see docs.databricks.com/dev-tools/cli/install
+databricks configure                                    # host + token
+databricks bundle validate                              # checks databricks.yml against your workspace
+databricks bundle deploy && databricks bundle run carbon_daily
+```
 
-1. Open `00_setup_and_ingest` and click **Run all**. The first run creates the schema `workspace.carbon` and the
-   volume `raw`, then stops at the CSV read because the file is not there yet. That is expected.
-2. Go to **Catalog → workspace → carbon → Volumes → raw → Upload to this volume** and upload `data/raw.csv`
-   from your laptop (the file the forecaster's training wrote).
-3. **Run all** again. The data checks print row counts, duplicate and missing half-hours, and the notebook writes
-   the Delta table `workspace.carbon.intensity_halfhourly`.
+## Where to look (and what to screenshot for the README)
 
-## 4. Run the experiments (`01_experiments`)
+| What | Where |
+| --- | --- |
+| Experiment runs, ablation comparison | **Experiments → carbon-forecaster** → tick the ablation runs → **Compare** → chart `mae_by_horizon_hour` |
+| Registered model, aliases, lineage | **Catalog → workspace → carbon → Models → carbon_forecaster** |
+| Daily job history | **Jobs & Pipelines → carbon-forecaster daily → Runs** (the run graph shows ingest → forecast) |
+| Loads | `SELECT * FROM workspace.carbon.ingest_log ORDER BY loaded_at DESC` |
+| Live accuracy by horizon | `SELECT * FROM workspace.carbon.forecast_accuracy` |
 
-Click **Run all**. It installs `holidays`, then runs two grids, each as a parent MLflow run with child runs:
+Save screenshots as `docs/databricks_job.png` (job run graph), `docs/databricks_runs.png` (experiments) and
+`docs/databricks_registry.png` (model with champion alias), then add them to the README.
 
-| Grid | Configurations | Folds | Time (approx.) |
-| --- | --- | --- | --- |
-| Ablations | pooled, pooled + absolute level (control), per hour, per hour + shrinkage | 6 | 35 min |
-| Gradient-boosting sweep | default, faster/slower learning, smaller/larger trees | 3 | 25 min |
+## What each notebook does
 
-Free Edition has a daily compute quota. If a cell stops, rerun it the next day; finished runs stay logged.
-
-**Look at the results:** left sidebar **Experiments → carbon-forecaster**.
-- The table lists every run with `mae`, `bias`, `mae_1h`, `skill_vs_best_naive_pct`, `interval_coverage_pct`.
-- Tick the four ablation runs → **Compare** → add a line chart of `mae_by_horizon_hour` against step. That chart
-  shows why each change was kept: the per-hour model fixes the short horizons, shrinkage fixes the long ones.
-- Each run's **Artifacts** tab has `mae_by_horizon.png` and the full `backtest_summary.json`.
-
-Take screenshots of the runs table and the comparison chart for the README.
-
-## 5. Register the champion (`02_register_champion`)
-
-**Run all.** It picks the 6-fold run with the lowest MAE, refits that configuration on all the data, logs it
-as an MLflow pyfunc model (signature, input example, pinned requirements, package source) and registers it as
-`workspace.carbon.carbon_forecaster`. The new version takes the `champion` alias only if its backtest MAE is no
-worse than the current champion's; otherwise it becomes `challenger`. The last cell loads the model by alias and
-forecasts the next 24 hours.
-
-See it under **Catalog → workspace → carbon → Models → carbon_forecaster**: versions, aliases, lineage to the run.
-
-## 6. Batch forecast and monitor (`03_batch_forecast`)
-
-**Run all.** It loads `carbon_forecaster@champion`, forecasts the next 24 hours from the latest data, appends the
-result to `workspace.carbon.forecasts`, and scores earlier forecasts against actuals that have arrived since.
-
-To make it a scheduled job: **Workflows → Create job**, task type Notebook, path `databricks/03_batch_forecast`,
-serverless compute, then add a schedule. (The accuracy table only fills once newer actuals are ingested: download a
-fresh CSV with `python -m carbon_forecast.train --data-csv data/raw.csv --days 365 --skip-backtest`, upload it and
-rerun notebook 00.)
-
-## What to say about it
-
-- **Experiment tracking:** every model change is a logged, reproducible run with its config, data window and
-  error at each horizon, so the README's development table can be regenerated rather than trusted.
-- **Model registry and promotion:** Unity Catalog versions with `champion` / `challenger` aliases and a simple
-  promotion rule based on backtest error.
-- **Batch inference and monitoring:** forecasts stored in Delta and scored against actuals by horizon and model
-  version, which is how drift would show up.
+| Notebook | In job | What it does |
+| --- | --- | --- |
+| `00_setup_and_ingest` | daily | Reads the landed CSV, runs quality checks (blocking on duplicates or negatives), Delta MERGE, logs the load |
+| `03_batch_forecast` | daily | Forecasts 24 hours with `@champion`, appends to `forecasts`, writes `forecast_accuracy` by model version and horizon |
+| `01_experiments` | retrain | Ablations and GBM sweep as nested MLflow runs: params, MAE at each horizon hour, charts |
+| `02_register_champion` | retrain | Refits the best 6-fold run, registers it in Unity Catalog, promotes to `champion` only if it beats the current one |

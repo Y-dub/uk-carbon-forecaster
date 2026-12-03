@@ -14,12 +14,18 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      - uses: actions/setup-java@v4  # local Spark + Delta for tests/test_lakehouse.py
+        with:
+          distribution: temurin
+          java-version: "17"
       - name: Install
-        run: pip install -e ".[dev,tracking]"
+        run: pip install -e ".[dev,tracking,spark,databricks]"
       - name: Lint
         run: ruff check .
       - name: Test
-        run: pytest
+        run: pytest -rs   # -rs lists skipped tests: the Delta MERGE tests must not be skipped here
+      - name: Delta tests really ran
+        run: pytest tests/test_lakehouse.py -rs -o addopts="" | tee lakehouse.txt && ! grep -q SKIPPED lakehouse.txt
 
   docker:
     needs: test

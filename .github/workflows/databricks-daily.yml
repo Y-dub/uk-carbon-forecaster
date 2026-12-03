@@ -1,0 +1,55 @@
+# Daily feed for the Databricks pipeline. Databricks Free Edition cannot call the Carbon Intensity API, so
+# GitHub Actions fetches the data, lands it in a Unity Catalog volume, deploys the bundle (so the jobs always
+# match the repo) and runs the daily job: Delta merge -> champion forecast -> accuracy scoring.
+#
+# Needs repository secrets DATABRICKS_HOST (https://<workspace>.cloud.databricks.com) and DATABRICKS_TOKEN
+# (User settings -> Developer -> Access tokens). Without them the job explains what is missing and stops.
+name: Databricks daily
+
+on:
+  schedule:
+    - cron: "37 7 * * *"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: Days of history to land (365 for the first run)
+        default: "16"
+
+concurrency: databricks-daily
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    env:
+      DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+      DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+    steps:
+      - name: Check secrets
+        id: secrets
+        run: |
+          if [ -z "$DATABRICKS_HOST" ] || [ -z "$DATABRICKS_TOKEN" ]; then
+            echo "::warning::DATABRICKS_HOST / DATABRICKS_TOKEN not set; see docs/databricks.md"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.secrets.outputs.ok == 'true'
+      - uses: actions/setup-python@v5
+        if: steps.secrets.outputs.ok == 'true'
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: databricks/setup-cli@main
+        if: steps.secrets.outputs.ok == 'true'
+      - name: Land data in the Unity Catalog volume
+        if: steps.secrets.outputs.ok == 'true'
+        run: |
+          pip install -e ".[databricks]"
+          python scripts/land_to_databricks.py --days "${{ inputs.days || '16' }}"
+      - name: Deploy the bundle
+        if: steps.secrets.outputs.ok == 'true'
+        run: databricks bundle deploy -t dev
+      - name: Run the daily job (ingest -> forecast -> score)
+        if: steps.secrets.outputs.ok == 'true'
+        run: databricks bundle run carbon_daily -t dev
